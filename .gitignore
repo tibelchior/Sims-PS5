@@ -1,0 +1,12 @@
+/upstream/
+/dist/
+/work/
+*.log
+*.ttf
+*.exe
+*.dll
+*.iff
+*.far
+__pycache__/
+.DS_Store
+.claude/

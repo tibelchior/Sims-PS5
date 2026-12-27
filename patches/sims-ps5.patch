@@ -1,0 +1,762 @@
+diff --git a/recomp/runtime/win32/core.c b/recomp/runtime/win32/core.c
+index a4a3ad8..c689ead 100644
+--- a/recomp/runtime/win32/core.c
++++ b/recomp/runtime/win32/core.c
+@@ -22,6 +22,13 @@ static uint32_t h_new_locked(int type, void *p)                     /* (hlock he
+     }
+     return 0;
+ }
++void ps5_handle_state(void)
++{
++    int n[32] = {0}, used = 0;
++    for (int k = 1; k < MAXH; k++) if (htab[k].type != H_FREE) { used++; n[htab[k].type & 31]++; }
++    fprintf(stderr, "[diag] handles: %d of %d used; files %d, finds %d, mappings %d, threads %d, events %d\n", used, MAXH, n[H_FILE & 31],
++            n[H_FIND & 31], n[H_MAPPING & 31], n[H_THREAD & 31], n[H_EVENT & 31]);
++}
+ uint32_t h_new(int type, void *p)
+ {
+     pthread_mutex_lock(&hlock); uint32_t h = h_new_locked(type, p); pthread_mutex_unlock(&hlock); return h;
+diff --git a/recomp/runtime/win32/dpnet.c b/recomp/runtime/win32/dpnet.c
+index 645a21d..593713e 100644
+--- a/recomp/runtime/win32/dpnet.c
++++ b/recomp/runtime/win32/dpnet.c
+@@ -7,6 +7,8 @@
+ #include "dp8proto.h"
+ #include <unistd.h>
+ int w32_spawn_service(void (*fn)(Ctx *, void *), void *arg);
++#include <sys/socket.h>
++#include <netinet/in.h>
+ #include <arpa/inet.h>
+ 
+ #define LOG(...) do { if (getenv("W32_DPLOG")) { fprintf(stderr, "dpnet %7.3f: ", dp8_tick() / 1000.0); fprintf(stderr, __VA_ARGS__); } } while (0)
+diff --git a/recomp/runtime/win32/ext.c b/recomp/runtime/win32/ext.c
+index 8e6b082..562ba9f 100644
+--- a/recomp/runtime/win32/ext.c
++++ b/recomp/runtime/win32/ext.c
+@@ -65,7 +65,9 @@ int ext_install(void)
+     rt_w32(G_MEM, nd + 28, nf - base); rt_w32(G_MEM, nd + 32, nn - base); rt_w32(G_MEM, nd + 36, no - base);
+     rt_w32(G_MEM, dd, nd - base); rt_w32(G_MEM, dd + 4, size);
+     /* FuBi looks at each function's first byte (following incremental-link jumps): our thunks must be readable */
++#ifndef SIMS_PS5
+     mprotect(G_MEM + THUNK_BASE, MAX_THUNKS * 16, PROT_READ | PROT_WRITE);
++#endif
+     memset(G_MEM + THUNK_BASE, 0xcc, MAX_THUNKS * 16);
+     if (getenv("DS_EXTLOG")) fprintf(stderr, "ext: %d engine functions added to the export table\n", n_ext);
+     return n_ext;
+diff --git a/recomp/runtime/win32/files.c b/recomp/runtime/win32/files.c
+index f3e5ce1..72bc140 100644
+--- a/recomp/runtime/win32/files.c
++++ b/recomp/runtime/win32/files.c
+@@ -4,6 +4,10 @@
+ #include <sys/stat.h>
+ #include <errno.h>
+ #include <sys/resource.h>
++#ifdef SIMS_PS5
++#include <sys/mman.h>
++#define lstat stat          /* lstat is refused for files in the title folder */
++#endif
+ #ifdef __linux__
+ #define st_birthtimespec st_ctim
+ #define st_atimespec st_atim
+@@ -28,10 +32,16 @@ char w32_drive_c[1024];                /* host directory for C:\ (other than the
+ char w32_cwd[1024] = "C:\\GOG Games\\Dungeon Siege";
+ static const char GAME_PREFIX[] = "c:\\gog games\\dungeon siege";
+ 
++#ifdef SIMS_PS5
++#include "dircache.h"
++#endif
+ /* find `name` in host directory `dir` ignoring case; writes the real name */
+ static int ci_lookup(const char *dir, const char *name, char *out, size_t cap)
+ {
+     char p[2048]; struct stat st;
++#ifdef SIMS_PS5
++    { const int hit = dc_lookup(dir, name, out, cap); if (hit >= 0) return hit; }
++#endif
+     snprintf(p, sizeof p, "%s/%s", dir, name);
+     if (!lstat(p, &st)) { snprintf(out, cap, "%s", name); return 1; }
+     DIR *d = opendir(dir); if (!d) return 0;
+@@ -118,6 +128,11 @@ static int host_path(const char *win, char *out, size_t cap, int mode, const cha
+ }
+ int w32_host_path(const char *win, char *out, size_t cap, int mode)
+ {
++#ifdef SIMS_PS5
++    const int found = host_path(win, out, cap, mode, w32_game_overlay, w32_game_layer);
++    { void fc_flush_path(const char *); void ps5_note_path(const char *, const char *, int); if (!found) { fc_flush_path(out); ps5_note_path(win, out, mode); } }
++    return found;
++#endif
+     return host_path(win, out, cap, mode, w32_game_overlay, w32_game_layer);
+ }
+ /* every host directory behind a game-folder directory (overlay, expansion layer, game folder); returns how many exist */
+@@ -300,19 +315,56 @@ IMPL(kernel32, GetTempFileNameA)
+ }
+ 
+ /* ---- file handles ---- */
+-typedef struct File { int fd; char path[1024]; int is_dir; char win[520]; } File;   /* win: the name it was opened by */
++typedef struct File { int fd; char path[1024]; int is_dir; char win[520];   /* win: the name it was opened by */
++#ifdef SIMS_PS5
++    off_t pos, at; uint8_t *block; size_t len; uint64_t generation; int writable, failed; struct Held *held; int pinned; uint64_t used;
++#endif
++} File;
++#ifdef SIMS_PS5
++#include "filecache.h"
++#define FILE_FD(f) fc_fd(f)
++#define FILE_STAT(f, st) fc_stat(f, st)
++#else
++#define FILE_FD(f) ((f)->fd)
++#define FILE_STAT(f, st) fstat((f)->fd, st)
++#endif
+ static uint64_t ft_from_ts(struct timespec t)
+ {
+     if (w32_deterministic) return 132000000000000000ull;          /* harness: file times must not differ between runs */
+     return ((uint64_t)t.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)t.tv_nsec / 100;
+ }
++#ifdef SIMS_PS5
++/* the last CreateFileA calls and what they returned (hooks.c prints them when a file that must open does not) */
++static struct { char win[120], host[140]; uint32_t disp, access, handle; int err; } asked[40];
++static unsigned nasked;
++static void ps5_asked(const char *win, const char *host, uint32_t disp, uint32_t access, uint32_t handle, int err)
++{
++    const unsigned k = __atomic_fetch_add(&nasked, 1, __ATOMIC_RELAXED) % 40;
++    const size_t n = strlen(win), m = strlen(host);
++    snprintf(asked[k].win, sizeof asked[k].win, "%s", n < sizeof asked[k].win ? win : win + n - (sizeof asked[k].win - 1));
++    snprintf(asked[k].host, sizeof asked[k].host, "%s", m < sizeof asked[k].host ? host : host + m - (sizeof asked[k].host - 1));
++    asked[k].disp = disp; asked[k].access = access; asked[k].handle = handle; asked[k].err = err;
++}
++void ps5_asked_print(void)
++{
++    const unsigned n = nasked;
++    for (unsigned k = n > 40 ? n - 40 : 0; k < n; k++)
++        fprintf(stderr, "[diag] CreateFile %s -> %s | access %08x disp %u | handle %x errno %d\n", asked[k % 40].win, asked[k % 40].host,
++                asked[k % 40].access, asked[k % 40].disp, asked[k % 40].handle, asked[k % 40].err);
++    fprintf(stderr, "[diag] current folder \"%s\", game folder \"%s\"\n", w32_cwd, w32_game_dir);
++}
++#define ASKED(h, e) ps5_asked(GS(ARG(0)), p, disp, access, h, e)
++#else
++#define ASKED(h, e) (void)0
++#endif
+ IMPL(kernel32, CreateFileA)
+ {
+     uint32_t access = ARG(1), disp = ARG(4), flags = ARG(5); char p[2048]; struct stat st;
+     /* only opens that write (or create/truncate) go to the data folder's overlay of the game folder; plain reads use
+      * the file where it is, so the game's archives are never copied */
+     int writes = (access & (0x40000000u | 0x10000000u)) || disp == 1 || disp == 2 || disp == 5;
+-    if (host(c, ARG(0), p, writes)) RET(0xffffffffu, 7);
++    p[0] = 0;
++    if (host(c, ARG(0), p, writes)) { ASKED(0, -1); RET(0xffffffffu, 7); }
+     if (!writes && stat(p, &st) && disp == 4 && host(c, ARG(0), p, 1)) RET(0xffffffffu, 7);   /* OPEN_ALWAYS creating it */
+     int exists = !stat(p, &st), isdir = exists && S_ISDIR(st.st_mode);
+     if (isdir && !(flags & 0x02000000)) { w32_set_last_error(c, 5); RET(0xffffffffu, 7); }
+@@ -321,16 +373,30 @@ IMPL(kernel32, CreateFileA)
+     switch (disp) {
+     case 1: if (exists) { w32_set_last_error(c, 80); RET(0xffffffffu, 7); } of |= O_CREAT | O_EXCL; break;
+     case 2: of |= O_CREAT | O_TRUNC; break;
+-    case 3: if (!exists) { w32_set_last_error(c, 2); RET(0xffffffffu, 7); } break;
++    case 3: if (!exists) { ASKED(0, errno); w32_set_last_error(c, 2); RET(0xffffffffu, 7); } break;
+     case 4: of |= O_CREAT; break;
+     case 5: if (!exists) { w32_set_last_error(c, 2); RET(0xffffffffu, 7); } of |= O_TRUNC; break;
+     }
+     if ((of & O_CREAT) && !(access & 0x40000000)) of = (of & ~O_ACCMODE) | O_RDWR;
+     int fd = open(p, of, 0644);
+-    if (fd < 0) { w32_set_last_error(c, errno == ENOENT ? 3 : 5); RET(0xffffffffu, 7); }
+-    File *f = calloc(1, sizeof *f); f->fd = fd; f->is_dir = isdir; snprintf(f->path, sizeof f->path, "%s", p); snprintf(f->win, sizeof f->win, "%s", GS(ARG(0)));
++    if (fd < 0) { ASKED(0, errno); w32_set_last_error(c, errno == ENOENT ? 3 : 5); RET(0xffffffffu, 7); }
++#ifdef SIMS_PS5
++    if (of & (O_TRUNC | O_CREAT)) fc_changed();
++#endif
++    File *f = calloc(1, sizeof *f); f->fd = fd;
++#ifdef SIMS_PS5
++    f->writable = (of & O_ACCMODE) != O_RDONLY;
++#endif
++    f->is_dir = isdir; snprintf(f->path, sizeof f->path, "%s", p); snprintf(f->win, sizeof f->win, "%s", GS(ARG(0)));
+     w32_set_last_error(c, (exists && (disp == 2 || disp == 4)) ? 183 : 0);
++#ifdef SIMS_PS5
++    fc_opened(f, of & O_TRUNC);
++#endif
+     uint32_t h = h_new(H_FILE, f);
++    ASKED(h, 0);
++#ifdef SIMS_PS5
++    if (!h) { fprintf(stderr, "[fs] no free handle for %s\n", f->path); }
++#endif
+     if (getenv("W32_FILELOG")) fprintf(stderr, "w32: CreateFileA(%s) -> %x fd %d (%s)\n", GS(ARG(0)), h, fd, p);
+     RET(h, 7);
+ }
+@@ -339,14 +405,22 @@ static int mapping_named(const Mapping *m);
+ void w32_mapping_free(void *p);
+ void w32_file_closed(HObj *o)
+ {
+-    if (o->type == H_FILE) { File *f = o->p; close(f->fd); free(f); }
++    if (o->type == H_FILE) { File *f = o->p;
++#ifdef SIMS_PS5
++        fc_close(f);
++#endif
++        close(f->fd); free(f); }
+     else if (o->type == H_MAPPING && !mapping_named(o->p)) w32_mapping_free(o->p);   /* views stay valid (mmap keeps the file) */
+ }
+ IMPL(kernel32, ReadFile)
+ {
+     HObj *o = h_get(ARG(0), H_FILE); uint32_t buf = ARG(1), n = ARG(2), rd = ARG(3);
+     if (!o) { w32_set_last_error(c, 6); RET(0, 5); }
++#ifdef SIMS_PS5
++    ssize_t r = fc_read(o->p, GP(buf), n);
++#else
+     ssize_t r = read(((File *)o->p)->fd, GP(buf), n);
++#endif
+     if (rd) rt_w32(G_MEM, rd, r > 0 ? (uint32_t)r : 0);
+     RET(r >= 0, 5);
+ }
+@@ -354,7 +428,11 @@ IMPL(kernel32, WriteFile)
+ {
+     HObj *o = h_get(ARG(0), H_FILE); uint32_t buf = ARG(1), n = ARG(2), wr = ARG(3);
+     if (!o) { w32_set_last_error(c, 6); RET(0, 5); }
++#ifdef SIMS_PS5
++    ssize_t r = fc_write(o->p, GP(buf), n);
++#else
+     ssize_t r = write(((File *)o->p)->fd, GP(buf), n);
++#endif
+     if (wr) rt_w32(G_MEM, wr, r > 0 ? (uint32_t)r : 0);
+     RET(r >= 0, 5);
+ }
+@@ -363,7 +441,11 @@ IMPL(kernel32, SetFilePointer)
+     HObj *o = h_get(ARG(0), H_FILE); uint32_t hi = ARG(2), method = ARG(3);
+     if (!o) { w32_set_last_error(c, 6); RET(0xffffffffu, 4); }
+     int64_t off = hi ? (int64_t)(((uint64_t)rt_r32(G_MEM, hi) << 32) | ARG(1)) : (int64_t)(int32_t)ARG(1);
++#ifdef SIMS_PS5
++    off_t r = fc_seek(o->p, off, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
++#else
+     off_t r = lseek(((File *)o->p)->fd, off, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
++#endif
+     if (r < 0) { w32_set_last_error(c, 131); RET(0xffffffffu, 4); }
+     if (hi) rt_w32(G_MEM, hi, (uint32_t)((uint64_t)r >> 32));
+     w32_set_last_error(c, 0); RET((uint32_t)r, 4);
+@@ -371,7 +453,7 @@ IMPL(kernel32, SetFilePointer)
+ IMPL(kernel32, GetFileSize)
+ {
+     HObj *o = h_get(ARG(0), H_FILE); struct stat st;
+-    if (!o || fstat(((File *)o->p)->fd, &st)) { w32_set_last_error(c, 6); RET(0xffffffffu, 2); }
++    if (!o || FILE_STAT((File *)o->p, &st)) { w32_set_last_error(c, 6); RET(0xffffffffu, 2); }
+     if (getenv("W32_FILELOG")) fprintf(stderr, "w32: GetFileSize(%x) fd %d %s -> %lld\n", ARG(0), ((File *)o->p)->fd, ((File *)o->p)->path, (long long)st.st_size);
+     if (ARG(1)) rt_w32(G_MEM, ARG(1), (uint32_t)((uint64_t)st.st_size >> 32));
+     RET((uint32_t)st.st_size, 2);
+@@ -379,14 +461,18 @@ IMPL(kernel32, GetFileSize)
+ IMPL(kernel32, GetFileSizeEx)                         /* (handle, LARGE_INTEGER *size) */
+ {
+     HObj *o = h_get(ARG(0), H_FILE); struct stat st;
+-    if (!o || fstat(((File *)o->p)->fd, &st)) { w32_set_last_error(c, 6); RET(0, 2); }
++    if (!o || FILE_STAT((File *)o->p, &st)) { w32_set_last_error(c, 6); RET(0, 2); }
+     rt_w64(G_MEM, ARG(1), (uint64_t)st.st_size); RET(1, 2);
+ }
+ IMPL(kernel32, SetFilePointerEx)                      /* (handle, LARGE_INTEGER distance (2 dwords), LARGE_INTEGER *new position, method) */
+ {
+     HObj *o = h_get(ARG(0), H_FILE); int64_t off = (int64_t)(((uint64_t)ARG(2) << 32) | ARG(1)); uint32_t np = ARG(3), method = ARG(4);
+     if (!o) { w32_set_last_error(c, 6); RET(0, 5); }
++#ifdef SIMS_PS5
++    off_t r = fc_seek(o->p, off, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
++#else
+     off_t r = lseek(((File *)o->p)->fd, off, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
++#endif
+     if (r < 0) { w32_set_last_error(c, 131); RET(0, 5); }
+     if (np) rt_w64(G_MEM, np, (uint64_t)r);
+     RET(1, 5);
+@@ -394,7 +480,7 @@ IMPL(kernel32, SetFilePointerEx)                      /* (handle, LARGE_INTEGER
+ IMPL(kernel32, GetFileTime)
+ {
+     HObj *o = h_get(ARG(0), H_FILE); struct stat st;
+-    if (!o || fstat(((File *)o->p)->fd, &st)) { w32_set_last_error(c, 6); RET(0, 4); }
++    if (!o || FILE_STAT((File *)o->p, &st)) { w32_set_last_error(c, 6); RET(0, 4); }
+     if (ARG(1)) rt_w64(G_MEM, ARG(1), ft_from_ts(st.st_birthtimespec));
+     if (ARG(2)) rt_w64(G_MEM, ARG(2), ft_from_ts(st.st_atimespec));
+     if (ARG(3)) rt_w64(G_MEM, ARG(3), ft_from_ts(st.st_mtimespec));
+@@ -425,7 +511,7 @@ IMPL(kernel32, SetFileInformationByHandle)
+     }
+     case 6:                                             /* {LARGE_INTEGER EndOfFile} */
+         if (size < 8) { w32_set_last_error(c, 24); RET(0, 4); }
+-        if (f->is_dir || (int64_t)rt_r64(G_MEM, info) < 0 || ftruncate(f->fd, (off_t)rt_r64(G_MEM, info))) { w32_set_last_error(c, 5); RET(0, 4); }
++        if (f->is_dir || (int64_t)rt_r64(G_MEM, info) < 0 || ftruncate(FILE_FD(f), (off_t)rt_r64(G_MEM, info))) { w32_set_last_error(c, 5); RET(0, 4); }
+         RET(1, 4);
+     }
+     fprintf(stderr, "w32: SetFileInformationByHandle class %u is not handled (%s)\n", cls, f->path);
+@@ -463,6 +549,9 @@ IMPL(kernel32, FindFirstFileA)
+     char dirwin[2048]; if (sl) snprintf(dirwin, sizeof dirwin, "%.*s", (int)(sl - win), win); else snprintf(dirwin, sizeof dirwin, ".");
+     if (!*dirwin) snprintf(dirwin, sizeof dirwin, "\\");
+     char dirs[3][2048]; int nd = w32_host_dirs(dirwin, dirs);
++#ifdef SIMS_PS5
++    for (int di = 0; di < nd; di++) fc_flush_dir(dirs[di]);
++#endif
+     if (!nd) { w32_set_last_error(c, 3); RET(0xffffffffu, 2); }
+     (void)p;
+     Find *fd = calloc(1, sizeof *fd); fd->ndir = nd; for (int k = 0; k < nd; k++) snprintf(fd->dir[k], sizeof fd->dir[k], "%s", dirs[k]);
+@@ -525,7 +614,7 @@ IMPL(kernel32, CreateFileMappingA)
+     else {
+         HObj *o = h_get(fh, H_FILE); struct stat st;
+         if (!o) { free(m); w32_set_last_error(c, 6); RET(0, 6); }
+-        m->fd = dup(((File *)o->p)->fd);
++        m->fd = dup(FILE_FD((File *)o->p));
+         if (m->fd < 0 || fstat(m->fd, &st)) { if (m->fd >= 0) close(m->fd); free(m); w32_set_last_error(c, 4); RET(0, 6); }   /* out of descriptors */
+         m->size = lo ? lo : (uint32_t)st.st_size;
+         if (m->writable && (uint64_t)st.st_size < m->size) ftruncate(m->fd, m->size);
+@@ -539,7 +628,7 @@ IMPL(kernel32, OpenFileMappingA)
+     for (int k = 0; k < nmnamed; k++) if (!strcmp(mnamed[k]->name, GS(ARG(2)))) RET(mnamed_h[k], 3);
+     w32_set_last_error(c, 2); RET(0, 3);
+ }
+-typedef struct View { uint32_t addr, size; } View;
++typedef struct View { uint32_t addr, size; int fd; uint32_t off, len; } View;   /* fd - 1: to write back to */
+ static View views[1024]; static int nviews;
+ static uint32_t map_view(Ctx *c, uint32_t h, uint32_t access, uint32_t offlo, uint32_t n, uint32_t want)
+ {
+@@ -551,10 +640,27 @@ static uint32_t map_view(Ctx *c, uint32_t h, uint32_t access, uint32_t offlo, ui
+     if (!a) { w32_set_last_error(c, 8); return 0; }
+     if (m->fd >= 0) {
+         int wr = (access & 2) && m->writable;
++#ifdef SIMS_PS5
++        /* no file mapping into the window: the view is a copy */
++        ssize_t got = 0; size_t done = 0; (void)wr;
++        while (done < sz && (got = pread(m->fd, G_MEM + a + done, sz - done, (off_t)offlo + (off_t)done)) > 0) done += (size_t)got;
++        if (got < 0)
++#else
+         void *r = mmap(G_MEM + a, sz, PROT_READ | PROT_WRITE, MAP_FIXED | (wr ? MAP_SHARED : MAP_PRIVATE), m->fd, offlo);
+-        if (r == MAP_FAILED) { vm_free(a, 0, 0x8000); w32_set_last_error(c, 5); return 0; }
++        if (r == MAP_FAILED)
++#endif
++ { vm_free(a, 0, 0x8000); w32_set_last_error(c, 5); return 0; }
++    }
++    if (nviews < 1024) {
++        views[nviews].addr = a; views[nviews].size = sz; views[nviews].fd = 0;
++#ifdef SIMS_PS5
++        if (m->fd >= 0 && (access & 2) && m->writable) {
++            views[nviews].fd = dup(m->fd) + 1; views[nviews].off = offlo;
++            views[nviews].len = n;
++        }
++#endif
++        nviews++;
+     }
+-    if (nviews < 1024) { views[nviews].addr = a; views[nviews++].size = sz; }
+     return a;
+ }
+ IMPL(kernel32, MapViewOfFile) { RET(map_view(c, ARG(0), ARG(1), ARG(3), ARG(4), 0), 5); }
+@@ -563,11 +669,18 @@ IMPL(kernel32, UnmapViewOfFile)
+ {
+     uint32_t a = ARG(0);
+     for (int k = 0; k < nviews; k++) if (views[k].addr == a) {
++#ifdef SIMS_PS5
++        if (views[k].fd) {
++            if (pwrite(views[k].fd - 1, G_MEM + a, views[k].len, views[k].off) != (ssize_t)views[k].len) fprintf(stderr, "[files] a mapped file was not written back\n");
++            close(views[k].fd - 1); fc_changed();
++        }
++#else
+         msync(G_MEM + a, views[k].size, MS_ASYNC);
++#endif
+         vm_free(a, 0, 0x8000);                                  /* replaces the file pages with fresh zero pages */
+         views[k] = views[--nviews]; RET(1, 1);
+     }
+     RET(0, 1);
+ }
+-int w32_file_fd(uint32_t h) { HObj *o = h_get(h, H_FILE); return o ? ((File *)o->p)->fd : -1; }
++int w32_file_fd(uint32_t h) { HObj *o = h_get(h, H_FILE); return o ? FILE_FD((File *)o->p) : -1; }
+ const char *w32_file_win_path(uint32_t h) { HObj *o = h_get(h, H_FILE); return o ? ((File *)o->p)->win : 0; }
+diff --git a/recomp/runtime/win32/gdi32.c b/recomp/runtime/win32/gdi32.c
+index e29702b..d722016 100644
+--- a/recomp/runtime/win32/gdi32.c
++++ b/recomp/runtime/win32/gdi32.c
+@@ -5,6 +5,8 @@
+ #include <CoreText/CoreText.h>
+ #include <CoreGraphics/CoreGraphics.h>
+ typedef CTFontRef HostFont;
++#elif defined(SIMS_PS5)
++typedef struct FontFile *HostFont;
+ #else
+ #include <ft2build.h>
+ #include FT_FREETYPE_H
+@@ -18,6 +20,7 @@ typedef struct GObj {
+     int type;
+     /* bitmap */ int bw, bh; uint32_t *px;            /* 0x00RRGGBB per pixel, top-down */
+     /* font */   HostFont font; int height, weight, italic; char face[64]; int ascent, descent, internal_leading, avg_w, max_w;
++    float scale;
+     /* dc */     uint32_t bitmap, fontsel, text_color, bk_color; int bk_mode;
+     uint32_t color;
+ } GObj;
+@@ -58,7 +61,7 @@ IMPL(gdi32, DeleteObject)
+     if (o->type == G_FONT && o->font) {
+ #ifdef __APPLE__
+         CFRelease(o->font);
+-#else
++#elif !defined(SIMS_PS5)
+         FT_Done_Face(o->font);
+ #endif
+     }
+@@ -118,6 +121,9 @@ static uint32_t make_font(int height, int weight, int italic, const char *face)
+     o->avg_w = (int)lround(adv[0].width); o->max_w = (int)lround(adv[1].width);
+     return g_new(o);
+ }
++#elif defined(SIMS_PS5)
++static GObj *dc_font(GObj *d);
++#include "font_ps5.h"
+ #else
+ static FT_Library ft_library;
+ static pthread_once_t font_once = PTHREAD_ONCE_INIT;
+@@ -176,7 +182,7 @@ static double advance(GObj *f, uint16_t ch)
+     if (CTFontGetGlyphsForCharacters(f->font, &u, &g, 1)) CTFontGetAdvancesForGlyphs(f->font, kCTFontOrientationHorizontal, &g, &a, 1);
+     return a.width;
+ }
+-#else
++#elif !defined(SIMS_PS5)
+ static double advance(GObj *f, uint16_t ch) {
+     if (FT_Load_Char(f->font, ch, FT_LOAD_DEFAULT)) return 0;
+     return f->font->glyph->advance.x / 64.0;
+@@ -220,7 +226,7 @@ static void draw_text(GObj *d, int x, int y, const uint16_t *s, int n)
+     CTLineDraw(line, cg);
+     CFRelease(line); CFRelease(as); CFRelease(attrs); CGColorRelease(col); CFRelease(str); CGContextRelease(cg);
+ }
+-#else
++#elif !defined(SIMS_PS5)
+ static uint32_t rgb_from_colorref(uint32_t c) { return ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255); }
+ static void draw_text(GObj *d, int x, int y, const uint16_t *s, int n) {
+     GObj *bm = G(d->bitmap, G_BITMAP), *f = dc_font(d); if (!bm || !f || n <= 0) return;
+diff --git a/recomp/runtime/win32/hooks.c b/recomp/runtime/win32/hooks.c
+index a26f6d8..1115bb8 100644
+--- a/recomp/runtime/win32/hooks.c
++++ b/recomp/runtime/win32/hooks.c
+@@ -73,8 +73,92 @@ static int sims_default_resolution(Ctx *c)
+     return 1;
+ }
+ #endif
++#ifdef SIMS_PS5
++#include <errno.h>
++#include <sys/stat.h>
++#include <string.h>
++void f_0046a760(Ctx *c);                 /* loads a string set: (chunk id, file name, set, 0), caller pops */
++void ps5_file_state(void); void ps5_handle_state(void); void ps5_asked_print(void); int ps5_descriptors(void);
++unsigned ps5_guest_backed_mib(void);
++static const char *guest_text(uint32_t p) { return p > 0x10000u ? (const char *)(G_MEM + p) : "(none)"; }
++static void names_diag(Ctx *c)
++{
++    static int done;
++    if (done >= 2) return;
++    done++;
++    fprintf(stderr, "[diag] ---- report %d: guest memory %u MiB, thread block %08x, esp %08x\n", done, ps5_guest_backed_mib(), c->fs_base, c->esp);
++    ps5_asked_print();
++    ps5_handle_state();
++    ps5_file_state();
++    char host[2048]; struct stat st;
++    const int r = w32_host_path("./GameData/live.iff", host, sizeof host, 0);
++    errno = 0;
++    const int s = r ? -1 : stat(host, &st);
++    fprintf(stderr, "[diag] ./GameData/live.iff resolves (%d) to %s: stat %d errno %d size %lld\n", r, r ? "" : host, s, errno, s ? -1ll : (long long)st.st_size);
++    fprintf(stderr, "[diag] ---- end of report\n");
++}
++/* the game's own open (0x5ac9f0) asks several file providers in turn; one saying no is normal. What each said of the
++ * names files is kept, and reported only when the whole open fails. */
++static struct { uint32_t open_fn; int code; } said_by[8];
++static unsigned nsaid_by;
++static char tried[200];
++static void open_step(Ctx *c)                 /* after one provider's open */
++{
++    const char *path = guest_text(rt_r32(G_MEM, c->ebp - 0x11c));
++    if (!strcasestr(path, "live.iff") && !strcasestr(path, "uitext.iff")) return;
++    snprintf(tried, sizeof tried, "%s", path);
++    const unsigned k = nsaid_by++ % 8;
++    said_by[k].open_fn = rt_r32(G_MEM, rt_r32(G_MEM, c->esi) + 0xc);
++    said_by[k].code = (int)c->eax;
++}
++static void open_end(Ctx *c)                  /* what the whole open answers */
++{
++    static unsigned reported;
++    if (c->eax && *tried && reported < 12) {
++        reported++;
++        fprintf(stderr, "[names] the game cannot open %s: code %d; %d files open\n", tried, (int)c->eax, ps5_descriptors());
++        for (unsigned k = nsaid_by > 8 ? nsaid_by - 8 : 0; k < nsaid_by; k++)
++            fprintf(stderr, "[names]   provider open %08x said %d\n", said_by[k % 8].open_fn, said_by[k % 8].code);
++        names_diag(c);
++    }
++    *tried = 0; nsaid_by = 0;
++}
++static int sims_names(Ctx *c, uint32_t addr)
++{
++    static unsigned said;
++    if (addr == 0x005acb5au) { open_step(c); return 1; }
++    if (addr == 0x005acbbdu) { open_end(c); return 1; }
++    if (addr == 0x0046a7f7u || addr == 0x0046a80fu) {   /* after opening the file, after reading the strings */
++        const int err = errno;
++        if (c->eax && said < 24 && ++said) fprintf(stderr, "[names] string set %x: %s failed (%08x, errno %d)\n", rt_r32(G_MEM, c->ebp + 8),
++                                                   addr == 0x0046a7f7u ? "opening the file" : "reading the strings", c->eax, err);
++        if (c->eax) names_diag(c);
++        return 1;
++    }
++    if (addr == 0x00546189u) {                          /* the first names are loaded, or not */
++        const uint32_t set = c->ebp - 0xb4, id = rt_r32(G_MEM, c->ebp - 0xb8) ? 0xa6u : 0xa5u;
++        for (int again = 1; again <= 8 && rt_r32(G_MEM, set + 0x64) == rt_r32(G_MEM, set + 0x60); again++) {
++            fprintf(stderr, "[names] list %x is empty (language %d): loading it again (%d)\n", id, G_MEM[set + 0x5d], again);
++            const uint32_t args[4] = { id, 0x00987688u, set, 0 };
++            for (int k = 3; k >= 0; k--) { c->esp -= 4; rt_w32(G_MEM, c->esp, args[k]); }
++            c->esp -= 4; rt_w32(G_MEM, c->esp, 0x00546186u);
++            f_0046a760(c);
++            c->esp += 16;
++        }
++        return 1;
++    }
++    if (addr == 0x005461b5u) {                          /* div ecx: the number of names */
++        if (!c->ecx) { fprintf(stderr, "[names] still no names: this one is left unnamed\n"); c->ecx = 1; }
++        return 1;
++    }
++    return 0;
++}
++#endif
+ void rt_hook(Ctx *c, uint32_t addr)
+ {
++#ifdef SIMS_PS5
++    if (sims_names(c, addr)) return;
++#endif
+     if (native_hook(c, addr)) return;
+ #ifdef SIMS_EDITION
+     if (sims_default_resolution(c)) return;
+diff --git a/recomp/runtime/win32/loader.c b/recomp/runtime/win32/loader.c
+index 49f95e1..cba1b44 100644
+--- a/recomp/runtime/win32/loader.c
++++ b/recomp/runtime/win32/loader.c
+@@ -1,6 +1,9 @@
+ /* Loader and import dispatch for the recompiled game: maps DungeonSiege.exe into guest memory at its preferred base,
+  * points every IAT slot at a thunk address, builds the PEB, the main TEB (with static TLS) and process parameters. */
+ #include "w32.h"
++#ifdef SIMS_PS5
++#include "guestmem.h"
++#endif
+ #include "edition.h"
+ #include <strings.h>
+ #include <setjmp.h>
+@@ -206,6 +209,9 @@ void w32_load_static_images(void);
+ int w32_load(const char *exe_path)
+ {
+     uint8_t *d; size_t n;
++#ifdef SIMS_PS5
++    if (!G_MEM && !(G_MEM = ps5_guest_reserve())) return -1;
++#endif
+     if (!G_MEM) {
+         void *p = mmap(0, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+         if (p == MAP_FAILED) return -1;
+diff --git a/recomp/runtime/win32/net_ole.c b/recomp/runtime/win32/net_ole.c
+index e70d5ae..81d45ba 100644
+--- a/recomp/runtime/win32/net_ole.c
++++ b/recomp/runtime/win32/net_ole.c
+@@ -1,5 +1,6 @@
+ /* WSOCK32 host name and addresses (what the multiplayer screens show) and OLE32 basics (DirectPlay 8 objects from dpnet.c). */
+ #include "w32.h"
++#include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <ifaddrs.h>
+ #include <net/if.h>
+diff --git a/recomp/runtime/win32/portmap.c b/recomp/runtime/win32/portmap.c
+index 2fb8950..49baa79 100644
+--- a/recomp/runtime/win32/portmap.c
++++ b/recomp/runtime/win32/portmap.c
+@@ -4,7 +4,9 @@
+  * the mapping is renewed while the game runs and removed when hosting ends. The router's public address is also
+  * learned, so the game can show it. DS_NO_PORTMAP=1 leaves the router alone. */
+ #include <arpa/inet.h>
++#ifndef SIMS_PS5
+ #include <net/route.h>
++#endif
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <pthread.h>
+@@ -27,7 +29,9 @@ static int public_tried;
+ /* ---- the default IPv4 gateway, from the routing table ---- */
+ static uint32_t gateway(void)
+ {
+-#ifdef __linux__
++#ifdef SIMS_PS5
++    return 0;
++#elif defined(__linux__)
+     FILE *f = fopen("/proc/net/route", "r");
+     if (!f) return 0;
+     char line[512], iface[64]; unsigned long dst, gw; unsigned flags, metric, best = ~0u;
+diff --git a/recomp/runtime/win32/prof.c b/recomp/runtime/win32/prof.c
+index f13724e..3601829 100644
+--- a/recomp/runtime/win32/prof.c
++++ b/recomp/runtime/win32/prof.c
+@@ -9,6 +9,7 @@
+ #include <pthread.h>
+ #endif
+ #include <signal.h>
++#include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -33,13 +34,17 @@ static void on_prof(int sig, siginfo_t *si, void *uc_)
+     uint32_t k = nbuf++;
+     if (k >= 4096) return;                       /* another thread is flushing: drop this sample */
+     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+-#ifdef __APPLE__
++#ifdef SIMS_PS5
++    buf[k].tid = (uint32_t)(uintptr_t)pthread_self();
++#elif defined(__APPLE__)
+     { uint64_t t = 0; pthread_threadid_np(NULL, &t); buf[k].tid = (uint32_t)t; }
+ #else
+     buf[k].tid = (uint32_t)syscall(SYS_gettid);
+ #endif
+     buf[k].ms = (uint32_t)((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
+-#if defined(__x86_64__)
++#ifdef SIMS_PS5
++    buf[k].rip = (uint64_t)uc->uc_mcontext.mc_rip;
++#elif defined(__x86_64__)
+     buf[k].rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+ #elif defined(__APPLE__) && defined(__aarch64__)
+     buf[k].rip = (uint64_t)uc->uc_mcontext->__ss.__pc;
+diff --git a/recomp/runtime/win32/seh.c b/recomp/runtime/win32/seh.c
+index 6f43772..0d46f0f 100644
+--- a/recomp/runtime/win32/seh.c
++++ b/recomp/runtime/win32/seh.c
+@@ -8,7 +8,12 @@
+ #include <signal.h>
+ #include <sys/ucontext.h>
+ #include <setjmp.h>
++#ifdef SIMS_PS5
++typedef struct { const char *dli_sname; void *dli_saddr, *dli_fbase; } Dl_info;
++static int dladdr(const void *a, Dl_info *i) { (void)a; (void)i; return 0; }
++#else
+ #include <dlfcn.h>
++#endif
+ #include "platform.h"
+ 
+ __thread Ctx *w32_cur_ctx;                     /* the guest context of this thread (set by thread entry points) */
+@@ -95,13 +100,23 @@ int w32_dispatch(Ctx *c, uint32_t code, uint32_t flags, uint32_t addr, int n, co
+ }
+ 
+ /* ---- host faults ---- */
++#ifdef SIMS_PS5
++#include "guestmem.h"
++#endif
+ static struct sigaction old_segv, old_bus;
+ static void on_fault(int sig, siginfo_t *si, void *uc)
+ {
+     uint8_t *a = (uint8_t *)si->si_addr; Ctx *c = w32_cur_ctx;
++#ifdef SIMS_PS5
++    if (G_MEM && a >= G_MEM && a < G_MEM + (1ull << 32) && ps5_guest_fault((uint32_t)(a - G_MEM))) return;
++#endif
+     if (c && G_MEM && a >= G_MEM && a < G_MEM + (1ull << 32)) {
+         uint32_t ga = (uint32_t)(a - G_MEM);
+-        #if defined(__linux__) && defined(__x86_64__)
++        #ifdef SIMS_PS5
++        ucontext_t *u = uc;
++        uint32_t write = (u->uc_mcontext.mc_err >> 1) & 1;
++        void *host_pc = (void *)u->uc_mcontext.mc_rip, *host_lr = 0;
++#elif defined(__linux__) && defined(__x86_64__)
+         ucontext_t *u = uc;
+         uint32_t write = (u->uc_mcontext.gregs[REG_ERR] >> 1) & 1;
+         void *host_pc = (void *)u->uc_mcontext.gregs[REG_RIP];
+@@ -134,6 +149,10 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
+              * (D3DX loading a texture straight from the archive): on Windows that fault reaches the game's exception
+              * filter too, which fills the page */
+             if (!ours && vm_page_state(ga) == 1) ours = 1;
++#ifdef SIMS_PS5
++            ours = 1;           /* no symbols at run time: every fault inside the window goes to the game's handlers */
++            { extern char __ehdr_start; fprintf(stderr, "recomp: %s of guest %08x, host code offset %lx\n", write ? "write" : "read", ga, (unsigned long)((char *)host_pc - &__ehdr_start)); }
++#endif
+             if (!ours) {
+                 fprintf(stderr, "recomp: runtime fault: %s of guest %08x in %s (thread %x)\n", write ? "write" : "read", ga,
+                         di.dli_sname ? di.dli_sname : "?", w32_tid(c));
+diff --git a/recomp/runtime/win32/vm.c b/recomp/runtime/win32/vm.c
+index 21abb5a..f5c2ac2 100644
+--- a/recomp/runtime/win32/vm.c
++++ b/recomp/runtime/win32/vm.c
+@@ -4,6 +4,12 @@
+ #include "w32.h"
+ #include <sys/mman.h>
+ #include "platform.h"
++#ifdef SIMS_PS5
++#include "guestmem.h"
++/* the console has no page protection here and no anonymous remapping: commit backs memory, the rest zeroes it */
++#define mmap(at, len, ...) ps5_guest_zero((uint32_t)((uint8_t *)(at) - G_MEM), (len))
++#define mprotect(at, len, prot) ((void)0)
++#endif
+ 
+ typedef struct Region { uint32_t base, size, type, prot; uint8_t *commit; } Region;   /* commit: per 4 KB page */
+ static Region *R; static int nR, capR;
+@@ -24,6 +30,9 @@ static void zero_range(uint32_t a, uint32_t n)
+ static int find(uint32_t a);
+ static void protect(uint32_t a, uint32_t n, int rw)
+ {
++#ifdef SIMS_PS5
++    if (rw && n) ps5_guest_commit(a, n);
++#endif
+     if (!w32_protect_memory || !n) return;
+     uint32_t lo = a & ~(HP - 1), hi = (a + n + HP - 1) & ~(HP - 1);
+     mprotect(G_MEM + lo, hi - lo, rw ? PROT_READ | PROT_WRITE : PROT_NONE);
+diff --git a/recomp/runtime/win32/vulkan.c b/recomp/runtime/win32/vulkan.c
+index fb8304e..8a8dec3 100644
+--- a/recomp/runtime/win32/vulkan.c
++++ b/recomp/runtime/win32/vulkan.c
+@@ -13,6 +13,9 @@
+  * Every allocation is mapped whole the first time and stays mapped until vkUnmapMemory or vkFreeMemory.
+  * W32_VK_MAP=placed|import|shadow picks one (default: the first the device offers). */
+ #include "vulkan_rt.h"
++#ifdef SIMS_PS5
++#include "guestmem.h"
++#endif
+ #include <dlfcn.h>
+ #include <sys/mman.h>
+ 
+@@ -35,7 +38,11 @@ static int load_host(void)
+ #else
+         static const char *libs[] = {"libvulkan.so.1", "libvulkan.so", 0};
+ #endif
++#ifndef SIMS_PS5
+         for (int k = 0; libs[k] && !gipa; k++) { void *h = dlopen(libs[k], RTLD_NOW | RTLD_LOCAL); if (h) gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr"); }
++#else
++        (void)libs;
++#endif
+     }
+     vk_trace = getenv("W32_VKLOG") != 0;
+     if (!gipa) fprintf(stderr, "vulkan: no Vulkan on this system\n");
+@@ -418,7 +425,11 @@ static void unmap(Mem *e)                                              /* mem_m
+     if (e->placed) {
+         VkMemoryUnmapInfoKHR ui = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, 0, VK_MEMORY_UNMAP_RESERVE_BIT_EXT, e->m};
+         vkp.vkUnmapMemory2KHR(e->dev, &ui);
++#ifdef SIMS_PS5
++        ps5_guest_forget(e->guest, e->gsize);
++#else
+         mmap(G_MEM + e->guest, e->gsize, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);   /* ours again */
++#endif
+     } else {
+         memcpy(e->host, G_MEM + e->guest, (size_t)e->size); vkp.vkUnmapMemory(e->dev, e->m); nmapped_shadow--;
+     }
+@@ -445,7 +456,11 @@ IMPL(vulkan_1, vkMapMemory)                                             /* (devi
+     if (!e->guest) {
+         VkDeviceSize al = di ? di->place_align : 4096; if (al < 65536) al = 65536;
+         uint32_t gsize = (uint32_t)((e->size + al - 1) / al * al);
++#ifdef SIMS_PS5
++        uint32_t g = e->size < 0xc0000000ull ? vm_alloc(0, gsize, di && di->placed ? 0x2000 : 0x3000, 4) : 0;
++#else
+         uint32_t g = e->size < 0xc0000000ull ? vm_alloc(0, gsize, 0x3000, 4) : 0;
++#endif
+         if (!g) r = VK_ERROR_MEMORY_MAP_FAILED;
+         else if (di && di->placed) {
+             VkMemoryMapPlacedInfoEXT pi = {VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT, 0, G_MEM + g};
+diff --git a/recomp/runtime/win32/vulkan_rt.h b/recomp/runtime/win32/vulkan_rt.h
+index 71ad5ea..55c785f 100644
+--- a/recomp/runtime/win32/vulkan_rt.h
++++ b/recomp/runtime/win32/vulkan_rt.h
+@@ -37,7 +37,11 @@ void vkh_forget(const void *host);
+ void vk_unknown_stype(uint32_t stype);
+ VkFormat vk_fix_format(VkFormat f);                    /* formats the device lacks, swapped for one it has (vulkan.c) */
+ extern int vk_trace;
++#ifdef SIMS_PS5
++#define VK_TRACE(name, r) do { static int shown_; if (vk_trace || shown_++ < 8 || ((int32_t)(r) < 0 && (int32_t)(r) != -1000001004)) fprintf(stderr, "vulkan: %s -> %d\n", name, (int32_t)(r)); } while (0)
++#else
+ #define VK_TRACE(name, r) do { if (vk_trace || ((int32_t)(r) < 0 && (int32_t)(r) != -1000001004)) fprintf(stderr, "vulkan: %s -> %d\n", name, (int32_t)(r)); } while (0)
++#endif
+ 
+ #include "vulkan_gen.h"
+ #endif
+diff --git a/recomp/tools/lift.py b/recomp/tools/lift.py
+index 9008e9d..2eb57bc 100644
+--- a/recomp/tools/lift.py
++++ b/recomp/tools/lift.py
+@@ -878,6 +878,9 @@ def main():
+             cp = find_crashpad_init(L)
+             if cp: L.overrides = {cp: 'crash reporting (crashpad): not started'}
+             else: print('warning: the crash-reporting set-up (minidump/binary_version) was not found; crashpad will stop the game')
++            # the random name generator of Steam build's Sims.exe (runtime/win32/hooks.c sims_names)
++            for va, what in ((0x46a7f7, 'open'), (0x46a80f, 'read'), (0x546189, 'load'), (0x5461b5, 'count'), (0x5acb5a, 'the provider\'s answer'), (0x5acbbd, 'the open\'s answer')):
++                L.hooks[va] = 'random names: ' + what
+             res = find_default_resolution(L)
+             for va in res: L.hooks[va] = 'the default resolution: the launch window\'s'
+             if not res: print('warning: the default resolution ("1024x768 (4:3)") was not found; the game starts in 4:3')

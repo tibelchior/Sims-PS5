@@ -1,0 +1,5 @@
+- sims-legacy-macos by Joshspeakman: the recompiler and Win32 runtime (see its LICENSE). `patches/sims-ps5.patch` modifies it.
+- `ps5/glue/perf_panel.h`: from outrun2-decomp (MIT, notice in the file).
+- `third_party/stb/stb_truetype.h`: Sean Barrett, public domain / MIT.
+- minimp3, MojoShader (in upstream), Mesa RADV, PS5 payload SDK: under their own licences.
+- The Sims is a trademark of Electronic Arts. This project is not affiliated with EA.
