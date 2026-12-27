@@ -4,8 +4,7 @@ A homebrew title for The Sims Legacy Collection, built on
 [sims-legacy-macos](https://github.com/Joshspeakman/sims-legacy-macos) (static recompilation of the Steam `Sims.exe`).
 You need your own Steam copy. This repository holds no game files.
 
-**Status: plays on a PS5.** The first-start setup, loading a house and playing have been run on one console. The
-latest controller changes (Square, holding the right stick, touchpad swipes) are not yet confirmed there.
+**Status: plays on a PS5.** The first-start setup, playing and the controls below have been confirmed on one console.
 
 ## Build
 
@@ -33,6 +32,11 @@ The package contains your game and Windows fonts copied from your Mac, and `eboo
 
 The game remembers the wall view. If you cannot see into the rooms, pick another with the small wall buttons in the
 bottom-left panel (or L3).
+
+## Release
+
+`tools/package-release.sh 1.0.0` packs the built title and the free Liberation fonts into `dist/Sims-PS5-v1.0.0.zip`,
+without any game files. Players add their own game folder; see `game/PUT_THE_GAME_FILES_HERE.txt` in the zip.
 
 ## Controls
 
